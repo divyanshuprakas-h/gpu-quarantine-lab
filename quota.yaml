@@ -1,0 +1,70 @@
+# Lab only. Configure the Kueue device class mapping in README.md first.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: lab-default
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: lab-eight
+spec:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: default
+  resourceGroups:
+  - coveredResources: ["example.com/gpu"]
+    flavors:
+    - name: lab-default
+      resources:
+      - name: example.com/gpu
+        nominalQuota: 8
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: lab-queue
+  namespace: default
+spec:
+  clusterQueue: lab-eight
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: lab-all-eight
+  namespace: default
+spec:
+  spec:
+    devices:
+      requests:
+      - name: gpu
+        exactly:
+          deviceClassName: lab-gpu
+          count: 8
+          allocationMode: ExactCount
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lab-quota-probe
+  namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: lab-queue
+spec:
+  suspend: true
+  template:
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: lab-node-0000
+      tolerations:
+      - operator: Exists
+      resourceClaims:
+      - name: gpu
+        resourceClaimTemplateName: lab-all-eight
+      containers:
+      - name: probe
+        image: registry.k8s.io/pause:3.10
+        resources:
+          claims:
+          - name: gpu
