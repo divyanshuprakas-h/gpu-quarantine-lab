@@ -1,0 +1,46 @@
+name: GPU quarantine
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'LICENSE']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: kubernetes/kubernetes
+          ref: 765dd1d145814464051056c0eff14b7357eace82
+          path: .kubernetes
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.0'
+          cache: false
+      - run: KUBE_SRC="$GITHUB_WORKSPACE/.kubernetes" sh check.sh
+  cluster:
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: [placement, eviction, quota]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install kind and YAML parser
+        run: |
+          go install sigs.k8s.io/kind@v0.33.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          python3 -m pip install PyYAML==6.0.3
+      - name: Check quarantine
+        run: bash live.sh ${{ matrix.phase }}
