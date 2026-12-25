@@ -1,5 +1,6 @@
 """Run one experiment in a new KWOK cluster created by live.sh."""
 import copy
+from detect import detect
 import json
 import os
 import subprocess
@@ -84,7 +85,8 @@ def setup():
 
 
 def inject(effect):
-    rule = copy.deepcopy(RULE)
+    rule = detect(json.loads((ROOT / "health.json").read_text()), get("resourceslice", NODE), RULE)
+    require(rule["spec"]["deviceSelector"] == RULE["spec"]["deviceSelector"], "unexpected fault target")
     rule["spec"]["taint"]["effect"] = effect
     create([rule])
     spec = get("devicetaintrule", "lab-fault")["spec"]
@@ -92,7 +94,7 @@ def inject(effect):
             spec["taint"]["effect"] == effect, spec)
 
 
-def submit(name, count=1, target=None, tolerate=False):
+def submit(name, count=1, target=None, tolerate=False, group=None):
     claim = copy.deepcopy(PROBE)
     claim["metadata"]["name"] = name
     req = claim["spec"]["devices"]["requests"][0]["exactly"]
@@ -111,6 +113,8 @@ def submit(name, count=1, target=None, tolerate=False):
                     "resourceClaims": [{"name": "gpu", "resourceClaimName": name}],
                     "containers": [{"name": "probe", "image": "registry.k8s.io/pause:3.10",
                                     "resources": {"claims": [{"name": "gpu"}]}}]}}
+    if group:
+        pod["spec"]["schedulingGroup"] = {"podGroupName": group}
     create([claim, pod])
     return get("pod", name)["metadata"]["uid"]
 
@@ -180,10 +184,26 @@ def placement():
 
 
 def eviction():
-    victim = submit("affected", target=SUSPECT)
-    neighbor = submit("neighbor", target="gpu-4")
+    group = json.loads((ROOT / "gang.json").read_text())
+    name = group["metadata"]["name"]
+    create([group])
+    inject("NoSchedule")
+    time.sleep(3)
+    victim = submit("affected", target=SUSPECT, group=name)
+    neighbor = submit("neighbor", target="gpu-4", group=name)
+    for _ in range(10):
+        for member, uid in (("affected", victim), ("neighbor", neighbor)):
+            pod = get("pod", member)
+            require(pod["metadata"]["uid"] == uid and not pod["spec"].get("nodeName")
+                    and pod["spec"]["schedulingGroup"]["podGroupName"] == name, pod)
+        time.sleep(2)
+    require(event(victim, "FailedScheduling", "cannot allocate all claims"), "missing device evidence")
+    require(event(neighbor, "FailedScheduling", "minCount (2) cannot be satisfied"), "missing gang evidence")
+    report("Before binding, NoSchedule held both group members. DRA and minCount=2 failures observed.")
+    kubectl("delete", "devicetaintrule", "lab-fault")
     bound("affected", victim, {SUSPECT})
     bound("neighbor", neighbor, {"gpu-4"})
+    report("Removing the rule released the same pair onto gpu-3 and gpu-4.")
     inject("NoSchedule")
     time.sleep(20)
     bound("affected", victim, {SUSPECT})

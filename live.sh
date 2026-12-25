@@ -16,7 +16,14 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-kind create cluster --name "$name" --wait 180s --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+kind create cluster --name "$name" --wait 180s --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --config=- <<'YAML'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+featureGates:
+  GenericWorkload: true
+runtimeConfig:
+  scheduling.k8s.io/v1beta1: "true"
+YAML
 kubectl version
 kubectl get devicetaintrules.resource.k8s.io
 kwok=https://github.com/kubernetes-sigs/kwok/releases/download/v0.8.0

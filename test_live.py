@@ -46,3 +46,32 @@ class Evidence(unittest.TestCase):
             self.assertEqual(bool(request.get("tolerations")), flag)
             self.assertIn("gpu-3", request["selectors"][0]["cel"]["expression"])
             self.assertEqual(pod["spec"]["resourceClaims"][0]["resourceClaimName"], claim["metadata"]["name"])
+
+
+class Detection(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.pod = json.loads((live.ROOT / "health.json").read_text())
+        self.rows = self.pod["status"]["containerStatuses"][0]["allocatedResourcesStatus"][0]["resources"]
+
+    def test_follows_the_reported_slot(self):
+        self.rows.reverse()
+        self.rows[0]["health"], self.rows[1]["health"] = "Unhealthy", "Healthy"
+        rule = live.detect(self.pod, live.SLICE, live.RULE)
+        self.assertEqual(rule["spec"]["deviceSelector"]["device"], "gpu-4")
+        self.assertEqual(live.SUSPECT, "gpu-3")
+
+    def test_ambiguous_input_never_proposes_clearance(self):
+        for health in ("Healthy", "Unknown"):
+            self.rows[0]["health"] = health
+            with self.assertRaises(ValueError):
+                live.detect(self.pod, live.SLICE, live.RULE)
+        self.rows[0]["health"] = "Unhealthy"
+        self.rows[1]["health"] = "Unhealthy"
+        with self.assertRaises(ValueError):
+            live.detect(self.pod, live.SLICE, live.RULE)
+
+    def test_wrong_pool(self):
+        self.rows[0]["resourceID"] = "gpu.lab.example.com/other/gpu-3"
+        with self.assertRaises(ValueError):
+            live.detect(self.pod, live.SLICE, live.RULE)

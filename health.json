@@ -1,0 +1,18 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {"name": "example-observation", "namespace": "default"},
+  "spec": {"nodeName": "lab-node-0000"},
+  "status": {
+    "containerStatuses": [{
+      "name": "probe",
+      "allocatedResourcesStatus": [{
+        "name": "claim:gpu",
+        "resources": [
+          {"resourceID": "gpu.lab.example.com/lab-node-0000/gpu-3", "health": "Unhealthy"},
+          {"resourceID": "gpu.lab.example.com/lab-node-0000/gpu-4", "health": "Healthy"}
+        ]
+      }]
+    }]
+  }
+}
