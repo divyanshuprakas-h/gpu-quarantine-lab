@@ -1,30 +1,46 @@
-# GPU quarantine lab
+# Quarantine the GPU, Not the Node
 
-One device fails on an eight-GPU node. Can a normal claim still use the other
-seven while a diagnostic claim reaches the affected device?
+[![GPU quarantine](https://github.com/divyanshuprakas-h/gpu-quarantine-lab/actions/workflows/lab.yml/badge.svg)](https://github.com/divyanshuprakas-h/gpu-quarantine-lab/actions/workflows/lab.yml)
 
-**Yes, in the allocator.** The test requests all seven healthy slots together,
-rejects a request for eight and checks that a diagnostic claim selects the
-exact suspect slot. A failed diagnostic leaves the device unavailable.
+**One suspect device, seven healthy slots.** In an eight-device Kubernetes lab, an ordinary claim obtained all seven healthy IDs while a diagnostic claim held only gpu-3. A separate Kueue Job reserved eight units but could not bind until the rule was removed.
 
-[Demo](demo.mp4) · [Example resources](fixture.json) · [Progress](PROGRESS.md)
+[Experiment results](RESULTS.md) · [Operator runbook](RUNBOOK.md) · [25-minute talk](TALK.md) · [Offline demo](demo.mp4) · [Progress](PROGRESS.md)
 
-## Reproduce the experiment
+## What changed when the fault arrived?
 
-Use a Kubernetes source checkout with its vendored dependencies and matching Go toolchain.
-The reference run used Go 1.27.0 on macOS arm64 and [Kubernetes at 765dd1d](https://github.com/kubernetes/kubernetes/tree/765dd1d145814464051056c0eff14b7357eace82).
-Run these commands from the repository root. Skip the clone if you already have this checkout.
+| Question | Observation |
+|---|---|
+| Can existing consumers continue? | Both stayed bound during the 20-second NoSchedule check. NoExecute evicted the targeted consumer while the other retained gpu-4. |
+| Can a new two-worker gang start? | Neither bound when one required gpu-3. Removing the rule released both original Pods. |
+| Can quota be available without a placement? | Kueue admitted eight units. The scheduler could allocate only seven eligible devices, so the Pod waited. |
+| Does a failed diagnostic clear quarantine? | The lab retained the rule and a new ordinary probe remained blocked. A simulated pass allowed recovery. |
+
+The control plane, scheduler, DeviceTaintRule and Kueue are real. KWOK simulates the worker. Health observations and diagnostic outcomes are synthetic. The lab measures allocation and Pod lifecycle decisions. It cannot establish hardware health, application progress or repair success.
+
+## Inspect a fault locally
+
+With Python 3.10 or newer, print a proposed rule without touching a cluster.
 
 ```sh
+python3 detect.py health.json
+```
+
+[The detector](detect.py) matches the [sample Pod status](health.json) against the driver, pool and device IDs in [fixture.json](fixture.json). Only an unambiguous report produces a rule. The diagnostic uses a device toleration to permit access and a CEL selector to pick gpu-3.
+
+## Replay the allocator
+
+Use Go 1.27.0 and the pinned Kubernetes checkout. Reuse an existing checkout by setting KUBE_SRC to its absolute path.
+
+```sh
+git clone https://github.com/divyanshuprakas-h/gpu-quarantine-lab.git
+cd gpu-quarantine-lab
 git clone --filter=blob:none --no-checkout https://github.com/kubernetes/kubernetes.git ../kubernetes-lab
 export KUBE_SRC="$(cd ../kubernetes-lab && pwd)"
 git -C "$KUBE_SRC" checkout 765dd1d145814464051056c0eff14b7357eace82
-sh run.sh test
+sh check.sh
 ```
 
-The launcher compiles named files inside the Kubernetes workspace to use the
-[upstream allocator](https://github.com/kubernetes/kubernetes/blob/765dd1d145814464051056c0eff14b7357eace82/staging/src/k8s.io/dynamic-resource-allocation/structured/allocator.go).
-It does not write to the checkout. No cluster credentials are needed for the offline checks.
+The [offline checks](check.sh) replay 32 independent allocator scenarios, compare [every recorded ID](allocator.csv), validate Kubernetes objects and test the live observer with synthetic inputs. Each allocation starts from a separate snapshot. The live placement job checks concurrent use.
 
 ```sh
 sh run.sh -slot 3 -effect NoSchedule -result fail
@@ -32,70 +48,16 @@ sh run.sh -slot 3 -effect NoExecute -result pass
 sh run.sh -slot 3 -export > resources.json
 ```
 
-## Reading the output
+## Run on Kubernetes
 
-1. Establish that a claim for eight devices fits.
-2. Inject a synthetic fault into one ResourceSlice device. The exported
-   DeviceTaintRule scopes the fault by driver, pool and device name. The
-   offline run applies the equivalent taint directly in memory.
-3. Confirm a normal request for that slot fails. Request the remaining seven
-   together and inspect every device ID.
-4. Pair a matching toleration with a CEL slot selector. A toleration alone
-   permits a device but does not direct a diagnostic to it.
-5. Keep the taint on failure. After a simulated pass, clear the injected taint
-   and check that eight devices fit again.
+Fork the repository and choose **Actions → GPU quarantine → Run workflow**. The [workflow](.github/workflows/lab.yml) runs an offline job and three isolated Linux jobs. For local Docker setup and cleanup see the [runbook](RUNBOOK.md).
 
-Each allocation uses a separate snapshot. This is a policy rehearsal. There
-is no real health sensor, running workload eviction, driver repair or persistent
-controller. NoExecute and NoSchedule are both checked for new allocations.
-Only a live eviction controller can demonstrate what happens to an existing Pod.
+| Command | What to inspect |
+|---|---|
+| `bash live.sh placement` | Allocation IDs, a failed diagnostic hold and restoration to eight |
+| `bash live.sh eviction` | [PodGroup](gang.json), minCount failures, consumer UIDs and the eviction event |
+| `bash live.sh quota` | [Kueue manifests](quota.yaml), Workload admission and the generated claim |
 
-## Disposable cluster runbook
+The [offline source](https://github.com/kubernetes/kubernetes/tree/765dd1d145814464051056c0eff14b7357eace82) is a v1.38 development snapshot. Live jobs use Kubernetes v1.37.0, kind v0.33.0 and KWOK v0.8.0. The quota job adds Kueue v0.20.0. The versions serve different experiments.
 
-Start with a fresh KWOK node named lab-node-0000, with the same hostname label.
-Use a control plane serving resource.k8s.io/v1 DeviceTaintRule. Set LAB to its
-context. Never target a production driver or edit a driver-owned ResourceSlice.
-
-```sh
-kubectl --context "$LAB" create --dry-run=server -f fixture.json
-kubectl --context "$LAB" create -f fixture.json
-kubectl --context "$LAB" get devicetaintrule lab-fault -o yaml
-```
-
-The fixture contains a synthetic inventory and an unbound diagnostic claim.
-A consumer Pod is required for scheduler allocation. For the untainted
-control, omit the DeviceTaintRule on a fresh cluster. Compare Pod events
-and allocated device IDs, then remove the lab rule only after a successful
-diagnostic. Inspect any remaining taints before admitting normal jobs.
-
-## Optional Kueue experiment
-
-Use only a disposable KWOK cluster with the lab inventory. Install Kueue with
-v1beta2 APIs, a running Kubernetes resource claim controller and the following
-fragment merged into the Kueue manager configuration before startup.
-
-```yaml
-resources:
-  deviceClassMappings:
-  - name: example.com/gpu
-    deviceClassNames: [lab-gpu]
-```
-
-With one eight-device node and no other allocations, create the queue and Job
-from [quota.yaml](quota.yaml). Inspect admission separately from Pod binding.
-
-```sh
-kubectl --context "$LAB" create -f quota.yaml
-kubectl --context "$LAB" -n default get workloads,pods,resourceclaims -o wide
-kubectl --context "$LAB" -n default describe pods -l job-name=lab-quota-probe
-```
-
-Compare two fresh runs, with and without a device taint. The question is whether
-quota for eight devices can be admitted while only seven are eligible. Check
-Workload admission conditions and Pod scheduling events. Do not infer capacity
-from quota alone. This cluster experiment has not been run here. Destroy the
-disposable cluster after collecting results. The pause container will not finish by itself.
-
-References: [DRA](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/),
-[KWOK](https://kwok.sigs.k8s.io/docs/user/kwok-in-cluster/),
-[Kueue device class mappings](https://kueue.sigs.k8s.io/docs/tasks/manage/setup_dra/).
+[Contributing](CONTRIBUTING.md) · [Apache License 2.0](LICENSE)
